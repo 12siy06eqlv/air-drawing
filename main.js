@@ -44,11 +44,14 @@ const STABLE_FRAMES = 3;        // 何フレーム連続で同じ判定なら状
 const FIST_CLEAR_MS = 1000;     // グーを何ミリ秒続けたら全消去するか
 
 // 筆モードの設定
-const BRUSH_MAX_SCALE = 2.5;    // 筆の一番太いときの太さ（ペンの太さの何倍か）
-const BRUSH_MIN_RATIO = 0.2;    // 一番細いときの太さ（一番太いときの何割か）
-const BRUSH_FAST_SPEED = 1200;  // この速さ（px/秒）以上で一番細くなる
-const BRUSH_SMOOTH = 0.25;      // 太さの変化のなめらかさ（小さいほどゆっくり変わる）
-const BRUSH_TAIL_TIME = 0.08;   // はらいの長さ（最後の速さ × この秒数）
+const BRUSH_MAX_SCALE = 4.0;    // 筆の一番太いときの太さ（ペンの太さの何倍か）
+const BRUSH_MIN_RATIO = 0.1;    // 一番細いときの太さ（一番太いときの何割か）
+const BRUSH_SLOW_SPEED = 80;    // この速さ（px/秒）以下なら一番太い
+const BRUSH_FAST_SPEED = 600;   // この速さ（px/秒）以上で一番細い
+const BRUSH_CURVE = 0.7;        // 1より小さいほど、少し速くしただけで細くなる
+const BRUSH_SMOOTH = 0.35;      // 太さの変化のなめらかさ（小さいほどゆっくり変わる）
+const BRUSH_TAIL_TIME = 0.15;   // はらいの長さ（払ったときの速さ × この秒数）
+const BRUSH_TAIL_WINDOW = 250;  // 描き終わる直前の何ミリ秒の中で一番速かった動きで払うか
 
 // 手の関節番号（MediaPipeの決まり）
 const WRIST = 0;
@@ -88,6 +91,8 @@ let penMode = "pen";            // "pen"：普通のペン ／ "brush"：筆
 // 筆の状態
 let brushWidth = 0;             // 今の筆の太さ
 let brushVel = { x: 0, y: 0 };  // 今の筆の速度（px/秒、なめらかにしたもの）
+let brushSpeed = 0;             // 今の速さ（画面表示用）
+let brushHistory = [];          // 直近の速度の記録 { vx, vy, t }（はらい用）
 
 let state = "NONE";             // 確定した状態
 let candidate = "NONE";         // 切り替え候補
@@ -354,7 +359,8 @@ function processFrame(result, now) {
 
   if (showSkeletonEl.checked) drawSkeleton(lm);
   drawShapeMessage(now);
-  showStatus(`状態：${STATE_LABEL[state]}`);
+  const extra = penMode === "brush" && state === "DRAW" ? `　速さ ${Math.round(brushSpeed)} px/秒` : "";
+  showStatus(`状態：${STATE_LABEL[state]}${extra}`);
 }
 
 // =============================================================
@@ -457,6 +463,7 @@ function drawBrush(p, now) {
     // 描き始め：細い状態から始める
     brushWidth = minW;
     brushVel = { x: 0, y: 0 };
+    brushHistory = [];
     stampLine(p, p, brushWidth, brushWidth);
     return;
   }
@@ -468,9 +475,15 @@ function drawBrush(p, now) {
   brushVel.x += (vx - brushVel.x) * 0.5;
   brushVel.y += (vy - brushVel.y) * 0.5;
   const speed = Math.hypot(brushVel.x, brushVel.y);
+  brushSpeed = speed;
 
-  // 速いほど細く：速さ0で maxW、BRUSH_FAST_SPEED 以上で minW
-  const ratio = Math.min(speed / BRUSH_FAST_SPEED, 1);
+  // 直近の速度を記録しておく（はらいの向きと長さに使う）
+  brushHistory.push({ vx: brushVel.x, vy: brushVel.y, t: now });
+  while (brushHistory.length && now - brushHistory[0].t > BRUSH_TAIL_WINDOW) brushHistory.shift();
+
+  // 速いほど細く：BRUSH_SLOW_SPEED 以下で maxW、BRUSH_FAST_SPEED 以上で minW
+  let ratio = (speed - BRUSH_SLOW_SPEED) / (BRUSH_FAST_SPEED - BRUSH_SLOW_SPEED);
+  ratio = Math.pow(Math.min(Math.max(ratio, 0), 1), BRUSH_CURVE);
   const target = maxW - (maxW - minW) * ratio;
 
   // 太さは一気に変えず、少しずつ目標に近づける
@@ -498,12 +511,15 @@ function stampLine(a, b, w1, w2) {
 }
 
 // はらい：描き終わりの速さの方向に、だんだん細くなる線を伸ばす
+// 指を止めてからジェスチャーを変えても払えるように、
+// 描き終わる直前（BRUSH_TAIL_WINDOW の間）で一番速かった動きを使う
 function drawBrushTail() {
-  if (!lastPoint || brushWidth <= 0) return;
-  const speed = Math.hypot(brushVel.x, brushVel.y);
-  const len = Math.min(speed * BRUSH_TAIL_TIME, currentSize * 12);
-  if (len < 3) return;                       // ゆっくり止めたときは、はらわない（とめ）
-  const ux = brushVel.x / speed, uy = brushVel.y / speed;
+  if (!lastPoint || brushWidth <= 0 || brushHistory.length === 0) return;
+  const peak = brushHistory.reduce((a, b) => (Math.hypot(b.vx, b.vy) > Math.hypot(a.vx, a.vy) ? b : a));
+  const speed = Math.hypot(peak.vx, peak.vy);
+  if (speed < BRUSH_SLOW_SPEED * 2) return;  // ゆっくり止めたときは、はらわない（とめ）
+  const len = Math.min(speed * BRUSH_TAIL_TIME, W * 0.25);
+  const ux = peak.vx / speed, uy = peak.vy / speed;
   const end = { x: lastPoint.x + ux * len, y: lastPoint.y + uy * len };
   stampLine(lastPoint, end, brushWidth, 0);
 }
