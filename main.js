@@ -35,12 +35,20 @@ const euroParamsEl = document.getElementById("euroParams");
 const minCutoffEl = document.getElementById("minCutoff");
 const betaEl = document.getElementById("beta");
 const autoShapeEl = document.getElementById("autoShape");
+const penModeSelect = document.getElementById("penModeSelect");
 
 // ---------- 設定 ----------
 const COLORS = ["#ff4d4d", "#ffb020", "#ffee44", "#44dd66", "#3fa9ff", "#c070ff", "#ffffff"];
 const SIZES = [4, 10, 20];      // ペンの太さ（px）
 const STABLE_FRAMES = 3;        // 何フレーム連続で同じ判定なら状態を切り替えるか
 const FIST_CLEAR_MS = 1000;     // グーを何ミリ秒続けたら全消去するか
+
+// 筆モードの設定
+const BRUSH_MAX_SCALE = 2.5;    // 筆の一番太いときの太さ（ペンの太さの何倍か）
+const BRUSH_MIN_RATIO = 0.2;    // 一番細いときの太さ（一番太いときの何割か）
+const BRUSH_FAST_SPEED = 1200;  // この速さ（px/秒）以上で一番細くなる
+const BRUSH_SMOOTH = 0.25;      // 太さの変化のなめらかさ（小さいほどゆっくり変わる）
+const BRUSH_TAIL_TIME = 0.08;   // はらいの長さ（最後の速さ × この秒数）
 
 // 手の関節番号（MediaPipeの決まり）
 const WRIST = 0;
@@ -75,6 +83,11 @@ let handLandmarker = null;
 let W = 640, H = 480;           // キャンバスの大きさ（カメラ映像と同じにする）
 let currentColor = COLORS[0];
 let currentSize = SIZES[1];
+let penMode = "pen";            // "pen"：普通のペン ／ "brush"：筆
+
+// 筆の状態
+let brushWidth = 0;             // 今の筆の太さ
+let brushVel = { x: 0, y: 0 };  // 今の筆の速度（px/秒、なめらかにしたもの）
 
 let state = "NONE";             // 確定した状態
 let candidate = "NONE";         // 切り替え候補
@@ -298,13 +311,13 @@ function processFrame(result, now) {
   // ④ 状態ごとの動作
   switch (state) {
     case "DRAW":
-      drawLine(tip);
-      drawCursor(tip, currentColor, currentSize / 2 + 3);
+      drawLine(tip, now);
+      drawCursor(tip, currentColor, (penMode === "brush" ? brushWidth : currentSize) / 2 + 3);
       break;
 
     case "MOVE":
       lastPoint = null;
-      drawCursor(tip, currentColor, currentSize / 2 + 3, true);
+      drawCursor(tip, currentColor, (penMode === "brush" ? currentSize * BRUSH_MAX_SCALE : currentSize) / 2 + 3, true);
       break;
 
     case "SELECT": {
@@ -314,7 +327,8 @@ function processFrame(result, now) {
       const item = paletteItemAt(pinchPt);
       if (item) {
         if (item.type === "color") currentColor = item.value;
-        else currentSize = item.value;
+        else if (item.type === "size") currentSize = item.value;
+        else setPenMode(item.value);
       }
       drawPalette(pinchPt);
       drawCursor(pinchPt, "#fff", 8, true);
@@ -399,10 +413,10 @@ function updateState(raw, now) {
 //  描く・消す
 // =============================================================
 
-function drawLine(p) {
+function drawLine(p, now) {
   // パレットの上には描かない
   if (p.y < paletteHeight()) {
-    endStroke(performance.now());
+    endStroke(now);
     lastPoint = null;
     return;
   }
@@ -411,7 +425,10 @@ function drawLine(p) {
     strokeSnapshot = drawCtx.getImageData(0, 0, W, H);
   }
   currentStroke.push({ x: p.x, y: p.y });
-  if (lastPoint) {
+
+  if (penMode === "brush") {
+    drawBrush(p, now);
+  } else if (lastPoint) {
     drawCtx.globalCompositeOperation = "source-over";
     drawCtx.strokeStyle = currentColor;
     drawCtx.lineWidth = currentSize;
@@ -422,7 +439,78 @@ function drawLine(p) {
     drawCtx.lineTo(p.x, p.y);
     drawCtx.stroke();
   }
-  lastPoint = { x: p.x, y: p.y };
+  lastPoint = { x: p.x, y: p.y, t: now };
+}
+
+// =============================================================
+//  筆モード
+//   ・ゆっくり動かすと太く、速く動かすと細くなる
+//   ・描き始めは細い線から太くなる（入り）
+//   ・速く払って描き終えると、先が細くなって抜ける（はらい）
+// =============================================================
+
+function drawBrush(p, now) {
+  const maxW = currentSize * BRUSH_MAX_SCALE;
+  const minW = maxW * BRUSH_MIN_RATIO;
+
+  if (!lastPoint) {
+    // 描き始め：細い状態から始める
+    brushWidth = minW;
+    brushVel = { x: 0, y: 0 };
+    stampLine(p, p, brushWidth, brushWidth);
+    return;
+  }
+
+  // 速さを計算（ブレで太さが暴れないように、速度もなめらかにする）
+  const dt = Math.max((now - lastPoint.t) / 1000, 1e-3);
+  const vx = (p.x - lastPoint.x) / dt;
+  const vy = (p.y - lastPoint.y) / dt;
+  brushVel.x += (vx - brushVel.x) * 0.5;
+  brushVel.y += (vy - brushVel.y) * 0.5;
+  const speed = Math.hypot(brushVel.x, brushVel.y);
+
+  // 速いほど細く：速さ0で maxW、BRUSH_FAST_SPEED 以上で minW
+  const ratio = Math.min(speed / BRUSH_FAST_SPEED, 1);
+  const target = maxW - (maxW - minW) * ratio;
+
+  // 太さは一気に変えず、少しずつ目標に近づける
+  const prevW = brushWidth;
+  brushWidth += (target - brushWidth) * BRUSH_SMOOTH;
+
+  stampLine(lastPoint, p, prevW, brushWidth);
+}
+
+// 2点の間に、太さを少しずつ変えた丸を敷き詰めて線にする
+function stampLine(a, b, w1, w2) {
+  const ctx = drawCtx;
+  ctx.globalCompositeOperation = "source-over";
+  ctx.fillStyle = currentColor;
+  const d = Math.hypot(b.x - a.x, b.y - a.y);
+  const steps = Math.max(1, Math.ceil(d / 1.5));
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const r = (w1 + (w2 - w1) * t) / 2;
+    if (r <= 0.2) continue;
+    ctx.beginPath();
+    ctx.arc(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// はらい：描き終わりの速さの方向に、だんだん細くなる線を伸ばす
+function drawBrushTail() {
+  if (!lastPoint || brushWidth <= 0) return;
+  const speed = Math.hypot(brushVel.x, brushVel.y);
+  const len = Math.min(speed * BRUSH_TAIL_TIME, currentSize * 12);
+  if (len < 3) return;                       // ゆっくり止めたときは、はらわない（とめ）
+  const ux = brushVel.x / speed, uy = brushVel.y / speed;
+  const end = { x: lastPoint.x + ux * len, y: lastPoint.y + uy * len };
+  stampLine(lastPoint, end, brushWidth, 0);
+}
+
+function setPenMode(mode) {
+  penMode = mode;
+  penModeSelect.value = mode;
 }
 
 function erase(p, r) {
@@ -449,6 +537,12 @@ function endStroke(now) {
   const snapshot = strokeSnapshot;
   currentStroke = [];
   strokeSnapshot = null;
+
+  // 筆モード：はらいを描いて終わり（筆の線は形が大事なので図形補正はしない）
+  if (penMode === "brush") {
+    drawBrushTail();
+    return;
+  }
   if (!autoShapeEl.checked || stroke.length === 0 || !snapshot) return;
 
   const shape = recognizeShape(stroke);
@@ -518,6 +612,8 @@ function paletteItems() {
   const items = [
     ...COLORS.map((c) => ({ type: "color", value: c })),
     ...SIZES.map((s) => ({ type: "size", value: s })),
+    { type: "mode", value: "pen", label: "ペン" },
+    { type: "mode", value: "brush", label: "筆" },
   ];
   const cellW = W / items.length;
   return items.map((it, i) => ({ ...it, x: i * cellW, y: 0, w: cellW, h: paletteHeight() }));
@@ -535,7 +631,9 @@ function drawPalette(hoverPt) {
     const cx = it.x + it.w / 2;
     const cy = it.h / 2;
     const selected =
-      (it.type === "color" && it.value === currentColor) || (it.type === "size" && it.value === currentSize);
+      (it.type === "color" && it.value === currentColor) ||
+      (it.type === "size" && it.value === currentSize) ||
+      (it.type === "mode" && it.value === penMode);
     const hovered =
       hoverPt !== null && hoverPt.x >= it.x && hoverPt.x < it.x + it.w && hoverPt.y < it.h;
 
@@ -544,11 +642,18 @@ function drawPalette(hoverPt) {
       ctx.beginPath();
       ctx.arc(cx, cy, it.h * 0.3, 0, Math.PI * 2);
       ctx.fill();
-    } else {
+    } else if (it.type === "size") {
       ctx.fillStyle = "#ddd";
       ctx.beginPath();
       ctx.arc(cx, cy, it.value / 2 + 1, 0, Math.PI * 2);
       ctx.fill();
+    } else {
+      ctx.fillStyle = "#fff";
+      ctx.font = `bold ${Math.round(it.h * 0.32)}px sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(it.label, cx, cy);
+      ctx.textBaseline = "alphabetic";
     }
     if (selected || hovered) {
       ctx.strokeStyle = selected ? "#fff" : "#9fd3ff";
@@ -653,6 +758,8 @@ saveBtn.addEventListener("click", () => {
   a.download = "air-drawing.png";
   a.click();
 });
+
+penModeSelect.addEventListener("change", () => setPenMode(penModeSelect.value));
 
 showVideoEl.addEventListener("change", () => {
   video.style.visibility = showVideoEl.checked ? "visible" : "hidden";
