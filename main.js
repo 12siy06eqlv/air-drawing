@@ -14,6 +14,8 @@ import {
   FilesetResolver,
   HandLandmarker,
 } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+// 図形の自動補正（自作）
+import { recognizeShape } from "./shape.js";
 
 // ---------- HTMLの部品を取得 ----------
 const video = document.getElementById("video");
@@ -32,6 +34,7 @@ const filterSelect = document.getElementById("filterSelect");
 const euroParamsEl = document.getElementById("euroParams");
 const minCutoffEl = document.getElementById("minCutoff");
 const betaEl = document.getElementById("beta");
+const autoShapeEl = document.getElementById("autoShape");
 
 // ---------- 設定 ----------
 const COLORS = ["#ff4d4d", "#ffb020", "#ffee44", "#44dd66", "#3fa9ff", "#c070ff", "#ffffff"];
@@ -79,6 +82,11 @@ let candidateCount = 0;
 let lastPoint = null;           // 直前に描いた点（線をつなぐため）
 let fistStartTime = null;
 let fistCleared = false;
+
+// 図形の自動補正用
+let currentStroke = [];         // 描いている最中の1本の線の点
+let strokeSnapshot = null;      // 線を描き始める前のキャンバスの状態（補正時に元に戻すため）
+let shapeMessage = null;        // 「円に補正」などの表示 { text, x, y, until }
 
 let lastVideoTime = -1;
 let fps = 0, frameCount = 0, fpsTimer = performance.now();
@@ -261,6 +269,7 @@ function processFrame(result, now) {
 
   // 手が映っていないとき：すべてリセット
   if (!result.landmarks || result.landmarks.length === 0) {
+    endStroke(now);
     state = "NONE";
     candidate = "NONE";
     candidateCount = 0;
@@ -268,6 +277,7 @@ function processFrame(result, now) {
     fistStartTime = null;
     tipFilter.reset();
     palmFilter.reset();
+    drawShapeMessage(now);
     showStatus("手が見つかりません");
     return;
   }
@@ -329,6 +339,7 @@ function processFrame(result, now) {
   }
 
   if (showSkeletonEl.checked) drawSkeleton(lm);
+  drawShapeMessage(now);
   showStatus(`状態：${STATE_LABEL[state]}`);
 }
 
@@ -374,6 +385,7 @@ function updateState(raw, now) {
     candidateCount = 1;
   }
   if (candidateCount >= STABLE_FRAMES && state !== candidate) {
+    if (state === "DRAW") endStroke(now);   // 描くのをやめた＝1本の線が終わった
     state = candidate;
     lastPoint = null;
     if (state === "FIST") {
@@ -390,9 +402,15 @@ function updateState(raw, now) {
 function drawLine(p) {
   // パレットの上には描かない
   if (p.y < paletteHeight()) {
+    endStroke(performance.now());
     lastPoint = null;
     return;
   }
+  // 線の描き始め：補正で元に戻せるように、今のキャンバスを保存しておく
+  if (currentStroke.length === 0) {
+    strokeSnapshot = drawCtx.getImageData(0, 0, W, H);
+  }
+  currentStroke.push({ x: p.x, y: p.y });
   if (lastPoint) {
     drawCtx.globalCompositeOperation = "source-over";
     drawCtx.strokeStyle = currentColor;
@@ -417,6 +435,75 @@ function erase(p, r) {
 
 function clearAll() {
   drawCtx.clearRect(0, 0, W, H);
+  currentStroke = [];
+  strokeSnapshot = null;
+}
+
+// =============================================================
+//  図形の自動補正
+//  1本の線を描き終わったら形を判定し、図形に近ければ描き直す
+// =============================================================
+
+function endStroke(now) {
+  const stroke = currentStroke;
+  const snapshot = strokeSnapshot;
+  currentStroke = [];
+  strokeSnapshot = null;
+  if (!autoShapeEl.checked || stroke.length === 0 || !snapshot) return;
+
+  const shape = recognizeShape(stroke);
+  if (!shape) return;                       // どの図形にも似ていなければそのまま
+
+  drawCtx.putImageData(snapshot, 0, 0);     // 手描きの線を消して描き始める前に戻す
+  drawShape(shape);                         // きれいな図形を描く
+
+  const last = stroke[stroke.length - 1];
+  shapeMessage = { text: `${shape.label}に補正`, x: last.x, y: last.y, until: now + 1200 };
+}
+
+function drawShape(shape) {
+  const ctx = drawCtx;
+  ctx.globalCompositeOperation = "source-over";
+  ctx.strokeStyle = currentColor;
+  ctx.lineWidth = currentSize;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  switch (shape.type) {
+    case "line":
+      ctx.moveTo(shape.x1, shape.y1);
+      ctx.lineTo(shape.x2, shape.y2);
+      break;
+    case "circle":
+      ctx.arc(shape.cx, shape.cy, shape.r, 0, Math.PI * 2);
+      break;
+    case "ellipse":
+      ctx.ellipse(shape.cx, shape.cy, shape.rx, shape.ry, 0, 0, Math.PI * 2);
+      break;
+    case "rect":
+      ctx.rect(shape.x, shape.y, shape.w, shape.h);
+      break;
+    case "polygon":
+      ctx.moveTo(shape.verts[0].x, shape.verts[0].y);
+      for (const v of shape.verts.slice(1)) ctx.lineTo(v.x, v.y);
+      ctx.closePath();
+      break;
+  }
+  ctx.stroke();
+}
+
+function drawShapeMessage(now) {
+  if (!shapeMessage || now > shapeMessage.until) return;
+  const ctx = overlayCtx;
+  const alpha = Math.min(1, (shapeMessage.until - now) / 400);   // 最後はふわっと消える
+  ctx.font = "bold 22px sans-serif";
+  ctx.textAlign = "center";
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = `rgba(0,0,0,${0.6 * alpha})`;
+  ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+  const y = Math.max(shapeMessage.y - 20, paletteHeight() + 24);
+  ctx.strokeText(shapeMessage.text, shapeMessage.x, y);
+  ctx.fillText(shapeMessage.text, shapeMessage.x, y);
 }
 
 // =============================================================
